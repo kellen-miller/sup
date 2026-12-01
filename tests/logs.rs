@@ -11,14 +11,17 @@ fn concurrent_first_runs_create_shared_cache_parents_safely() {
     let workers: Vec<_> = (0..24)
         .map(|_| {
             let home = home.path().to_path_buf();
-            let barrier = barrier.clone();
+            let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 barrier.wait();
                 sup::logs::create_run_dir(&home).unwrap()
             })
         })
         .collect();
-    let paths: HashSet<_> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+    let paths: HashSet<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
     assert_eq!(paths.len(), 24);
     assert!(paths.iter().all(|path| path.is_dir()));
 }

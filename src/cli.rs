@@ -113,7 +113,7 @@ where
         }
     };
     dispatch(
-        RunSettings {
+        &RunSettings {
             no_tui: cli.no_tui,
             tail: cli.tail,
             retention_days: cli.log_retention_days,
@@ -122,7 +122,7 @@ where
         },
         loaded,
         selected,
-        command,
+        &command,
         home,
     )
 }
@@ -132,7 +132,8 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    match Cli::try_parse_from(std::iter::once("sup".into()).chain(args.into_iter().map(Into::into))) {
+    match Cli::try_parse_from(std::iter::once("sup".into()).chain(args.into_iter().map(Into::into)))
+    {
         Ok(cli) => Ok(cli),
         Err(error) => {
             let code = error.exit_code();
@@ -159,17 +160,20 @@ fn run_config(
                     return 2;
                 }
             };
-            create_exclusive(&output.unwrap_or(default_path), config::DEFAULT_CONFIG.as_bytes())
+            create_exclusive(
+                &output.unwrap_or(default_path),
+                config::DEFAULT_CONFIG.as_bytes(),
+            )
         }
         ConfigAction::Migrate { from, to } => migrate(&from, &to, home, env),
     }
 }
 
 fn dispatch(
-    settings: RunSettings,
+    settings: &RunSettings,
     loaded: config::LoadedConfig,
     selected: Vec<config::Job>,
-    command: Command,
+    command: &Command,
     home: PathBuf,
 ) -> i32 {
     match command {
@@ -202,17 +206,23 @@ fn dispatch(
             }
             0
         }
-        Command::Run => run_jobs(&settings, &loaded, &selected, home),
+        Command::Run => run_jobs(settings, &loaded, &selected, home),
         Command::Config(_) | Command::Last { .. } => unreachable!(),
     }
 }
 
 /// Runs the selected jobs on a worker thread while the display consumes events, then prints the summary.
-fn run_jobs(settings: &RunSettings, loaded: &config::LoadedConfig, selected: &[config::Job], home: PathBuf) -> i32 {
+fn run_jobs(
+    settings: &RunSettings,
+    loaded: &config::LoadedConfig,
+    selected: &[config::Job],
+    home: PathBuf,
+) -> i32 {
     let started = std::time::Instant::now();
     let cancellation = Cancellation::new();
     let home_dir = home.clone();
-    let interactive = !settings.no_tui && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let interactive =
+        !settings.no_tui && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     let options = RunOptions {
         home,
         retention_days: settings.retention_days.unwrap_or(loaded.retention_days),
@@ -223,11 +233,22 @@ fn run_jobs(settings: &RunSettings, loaded: &config::LoadedConfig, selected: &[c
     let (auth_tx, auth_rx) = std::sync::mpsc::sync_channel(8);
     let worker_cancel = cancellation.clone();
     let worker_jobs = selected.to_vec();
-    let worker = std::thread::spawn(move || runner::run(&worker_jobs, options, events_tx, auth_tx, worker_cancel));
+    let worker = std::thread::spawn(move || {
+        runner::run(&worker_jobs, &options, events_tx, auth_tx, &worker_cancel)
+    });
     let displayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        display::run(selected, events_rx, auth_rx, cancellation.clone(), settings.no_tui)
+        display::run(
+            selected,
+            &events_rx,
+            &auth_rx,
+            &cancellation,
+            settings.no_tui,
+        )
     }))
     .unwrap_or_else(|_| Err("dashboard panicked".to_owned()));
+    // Closing both receivers unblocks a runner still sending after the display ended.
+    drop(events_rx);
+    drop(auth_rx);
     if displayed.is_err() {
         cancellation.cancel();
     }
@@ -298,12 +319,14 @@ fn last(home: &std::path::Path, copy: bool) -> i32 {
 }
 
 fn direct_brew(command: &[String]) -> bool {
-    command
-        .first()
-        .is_some_and(|exe| std::path::Path::new(exe).file_name().and_then(|s| s.to_str()) == Some("brew"))
-        && command
-            .get(1)
-            .is_some_and(|arg| matches!(arg.as_str(), "install" | "upgrade" | "reinstall"))
+    command.first().is_some_and(|exe| {
+        std::path::Path::new(exe)
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("brew")
+    }) && command
+        .get(1)
+        .is_some_and(|arg| matches!(arg.as_str(), "install" | "upgrade" | "reinstall"))
 }
 
 fn create_exclusive(path: &PathBuf, bytes: &[u8]) -> i32 {
@@ -322,7 +345,10 @@ fn create_exclusive(path: &PathBuf, bytes: &[u8]) -> i32 {
     let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
         Ok(file) => file,
         Err(error) => {
-            eprintln!("sup: cannot create temporary output for {}: {error}", path.display());
+            eprintln!(
+                "sup: cannot create temporary output for {}: {error}",
+                path.display()
+            );
             return 2;
         }
     };
@@ -332,9 +358,15 @@ fn create_exclusive(path: &PathBuf, bytes: &[u8]) -> i32 {
         .and_then(|()| fs::hard_link(&temp, path))
     {
         if let Err(cleanup_error) = fs::remove_file(&temp) {
-            eprintln!("sup: cannot remove temporary file {}: {cleanup_error}", temp.display());
+            eprintln!(
+                "sup: cannot remove temporary file {}: {cleanup_error}",
+                temp.display()
+            );
         }
-        eprintln!("sup: cannot publish {} without overwriting: {error}", path.display());
+        eprintln!(
+            "sup: cannot publish {} without overwriting: {error}",
+            path.display()
+        );
         return 2;
     }
     if let Err(error) = fs::remove_file(&temp) {
@@ -349,7 +381,12 @@ fn create_exclusive(path: &PathBuf, bytes: &[u8]) -> i32 {
     0
 }
 
-fn migrate(from: &PathBuf, to: &PathBuf, home: &std::path::Path, env: &HashMap<String, String>) -> i32 {
+fn migrate(
+    from: &PathBuf,
+    to: &PathBuf,
+    home: &std::path::Path,
+    env: &HashMap<String, String>,
+) -> i32 {
     if from == to {
         eprintln!("sup: migration input and output must be different paths");
         return 2;

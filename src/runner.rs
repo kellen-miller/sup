@@ -117,16 +117,16 @@ extern "C" fn signal_handler(_: libc::c_int) {
 /// Returns an error when run-log setup or authentication setup fails.
 pub fn run(
     jobs: &[Job],
-    options: RunOptions,
+    options: &RunOptions,
     events: mpsc::SyncSender<RunEvent>,
     auth_requests: mpsc::SyncSender<AuthRequest>,
-    cancellation: Cancellation,
+    cancellation: &Cancellation,
 ) -> Result<Vec<JobResult>, String> {
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
-    let run_dir =
-        logs::create_run_dir(&options.home).map_err(|error| format!("cannot create run directory: {error}"))?;
+    let run_dir = logs::create_run_dir(&options.home)
+        .map_err(|error| format!("cannot create run directory: {error}"))?;
     notify(&events, RunEvent::RunDirectory(run_dir.clone()));
     if options.cleanup_logs {
         logs::cleanup_old_runs(&options.home, &run_dir, options.retention_days)
@@ -135,14 +135,24 @@ pub fn run(
 
     let auth = AuthSession::new(jobs, auth_requests, cancellation.clone())?;
     let mut results = vec![None; jobs.len()];
-    for (index, job) in jobs.iter().enumerate().filter(|(_, job)| job.phase == "core") {
+    for (index, job) in jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.phase == "core")
+    {
         let result = if cancellation.is_cancelled() {
             cancelled(job, "run cancelled")
         } else {
-            match prepare(job, &run_dir, &cancellation) {
-                Ok(Some((path, file))) => {
-                    execute(job, path, file, &events, &auth, &cancellation, options.request_color)
-                }
+            match prepare(job, &run_dir, cancellation) {
+                Ok(Some((path, file))) => execute(
+                    job,
+                    path,
+                    file,
+                    &events,
+                    &auth,
+                    cancellation,
+                    options.request_color,
+                ),
                 Ok(None) => requirement_result(job, &run_dir),
                 Err(result) => *result,
             }
@@ -152,11 +162,15 @@ pub fn run(
     }
 
     let mut prepared = Vec::new();
-    for (index, job) in jobs.iter().enumerate().filter(|(_, job)| job.phase == "parallel") {
+    for (index, job) in jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, job)| job.phase == "parallel")
+    {
         let result = if cancellation.is_cancelled() {
             Some(cancelled(job, "run cancelled"))
         } else {
-            match prepare(job, &run_dir, &cancellation) {
+            match prepare(job, &run_dir, cancellation) {
                 Ok(Some((path, file))) => {
                     prepared.push((index, job, path, file));
                     None
@@ -181,7 +195,15 @@ pub fn run(
                 index,
                 job,
                 scope.spawn(move || {
-                    let result = execute(job, path, file, &events, auth, &cancellation, options.request_color);
+                    let result = execute(
+                        job,
+                        path,
+                        file,
+                        &events,
+                        auth,
+                        &cancellation,
+                        options.request_color,
+                    );
                     notify(&events, RunEvent::Finished(Box::new(result.clone())));
                     result
                 }),
@@ -189,12 +211,20 @@ pub fn run(
         }
         for (index, job, worker) in workers {
             results[index] = Some(worker.join().unwrap_or_else(|_| {
-                let result = failed(job, "parallel job worker panicked", None, None, Duration::ZERO);
+                let result = failed(
+                    job,
+                    "parallel job worker panicked",
+                    None,
+                    None,
+                    Duration::ZERO,
+                );
                 notify(&events, RunEvent::Finished(Box::new(result.clone())));
                 result
             }));
         }
     });
+    // Closing the event stream tells the receiver that the run is complete.
+    drop(events);
     Ok(results.into_iter().flatten().collect())
 }
 
@@ -211,7 +241,10 @@ fn notify(events: &mpsc::SyncSender<RunEvent>, event: RunEvent) -> bool {
 pub fn exit_code(results: &[JobResult], cancellation: &Cancellation) -> i32 {
     if cancellation.is_cancelled() {
         130
-    } else if results.iter().any(|result| result.status == JobStatus::Failed) {
+    } else if results
+        .iter()
+        .any(|result| result.status == JobStatus::Failed)
+    {
         1
     } else {
         0
@@ -220,7 +253,9 @@ pub fn exit_code(results: &[JobResult], cancellation: &Cancellation) -> i32 {
 
 pub fn displayed_command(job: &Job) -> Vec<String> {
     let mut command = job.command.clone();
-    if command.first().is_some_and(|value| value == "sup-rust-update")
+    if command
+        .first()
+        .is_some_and(|value| value == "sup-rust-update")
         && let Ok(executable) = std::env::current_exe()
     {
         command[0] = executable
@@ -233,7 +268,11 @@ pub fn displayed_command(job: &Job) -> Vec<String> {
     command
 }
 
-fn prepare(job: &Job, run_dir: &Path, cancellation: &Cancellation) -> Result<Option<(PathBuf, File)>, Box<JobResult>> {
+fn prepare(
+    job: &Job,
+    run_dir: &Path,
+    cancellation: &Cancellation,
+) -> Result<Option<(PathBuf, File)>, Box<JobResult>> {
     let mut missing = Vec::new();
     for variable in &job.required_env {
         if std::env::var_os(variable).is_none_or(|value| value.is_empty()) {
@@ -282,7 +321,10 @@ fn requirement_result(job: &Job, run_dir: &Path) -> JobResult {
     let log_path = match logs::create_job_log(run_dir, &job.log_name) {
         Ok((path, mut file)) => {
             if let Err(error) = writeln!(file, "{reason}") {
-                eprintln!("sup: cannot write requirement result to {}: {error}", path.display());
+                eprintln!(
+                    "sup: cannot write requirement result to {}: {error}",
+                    path.display()
+                );
             }
             Some(path)
         }
@@ -332,7 +374,9 @@ fn execute(
             );
         }
     };
-    command.stdout(Stdio::from(writer)).stderr(Stdio::from(stderr_writer));
+    command
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(stderr_writer));
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     #[cfg(unix)]
@@ -353,11 +397,13 @@ fn execute(
     drop(command);
     cancellation.register(pid);
     let log = Arc::new(Mutex::new(log));
-    let reader_log = log.clone();
+    let reader_log = Arc::clone(&log);
     let reader_job = job.name.clone();
     let reader_events = events.clone();
-    let reader_thread = thread::spawn(move || read_output(&mut reader, reader_log, reader_job, reader_events));
-    let (exit_code, failure) = monitor_child(pid, reader_thread, log.clone(), &authorization, cancellation);
+    let reader_thread =
+        thread::spawn(move || read_output(&mut reader, &reader_log, reader_job, &reader_events));
+    let (exit_code, failure) =
+        monitor_child(pid, reader_thread, &log, &authorization, cancellation);
     cancellation.unregister(pid);
 
     let elapsed = started.elapsed();
@@ -426,7 +472,10 @@ fn authorize_job(
     };
     if job.auth == AuthMode::Preflight && !auth.preflight(&authorization, cancellation) {
         if cancellation.is_cancelled() {
-            return Err(Box::new(cancelled(job, "run cancelled during authentication")));
+            return Err(Box::new(cancelled(
+                job,
+                "run cancelled during authentication",
+            )));
         }
 
         let mut result = failed(
@@ -465,7 +514,10 @@ fn output_pipe() -> Result<(File, File), String> {
     let mut descriptors = [-1; 2];
     // SAFETY: `descriptors` points to two writable integers as required by pipe(2).
     if unsafe { libc::pipe(descriptors.as_mut_ptr()) } == -1 {
-        return Err(format!("cannot create output pipe: {}", io::Error::last_os_error()));
+        return Err(format!(
+            "cannot create output pipe: {}",
+            io::Error::last_os_error()
+        ));
     }
     // SAFETY: pipe(2) initialized each descriptor and ownership transfers to File.
     let reader = unsafe { File::from_raw_fd(descriptors[0]) };
@@ -474,7 +526,10 @@ fn output_pipe() -> Result<(File, File), String> {
     for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
         // SAFETY: fd is an open descriptor owned by reader or writer.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(format!("cannot secure output pipe: {}", io::Error::last_os_error()));
+            return Err(format!(
+                "cannot secure output pipe: {}",
+                io::Error::last_os_error()
+            ));
         }
     }
     Ok((reader, writer))
@@ -483,7 +538,7 @@ fn output_pipe() -> Result<(File, File), String> {
 fn monitor_child(
     pid: i32,
     reader_thread: thread::JoinHandle<Result<(), String>>,
-    log: Arc<Mutex<File>>,
+    log: &Arc<Mutex<File>>,
     authorization: &crate::auth::JobAuthorization,
     cancellation: &Cancellation,
 ) -> (Option<i32>, Option<String>) {
@@ -561,7 +616,9 @@ fn poll_child(pid: i32, reaped: &mut bool, exit_code: &mut Option<i32>) -> Optio
         } else if libc::WIFSTOPPED(status) {
             let signal = libc::WSTOPSIG(status);
             if signal == libc::SIGTTIN || signal == libc::SIGTTOU {
-                return Some("job needs terminal input; interactive child input is unsupported".into());
+                return Some(
+                    "job needs terminal input; interactive child input is unsupported".into(),
+                );
             }
         }
     } else if waited == -1 {
@@ -587,9 +644,9 @@ fn terminate_process_group(pid: i32) {
 
 fn read_output<R: Read>(
     mut stream: R,
-    log: Arc<Mutex<File>>,
+    log: &Arc<Mutex<File>>,
     job: String,
-    events: mpsc::SyncSender<RunEvent>,
+    events: &mpsc::SyncSender<RunEvent>,
 ) -> Result<(), String> {
     let mut bytes = vec![0; OUTPUT_CHUNK];
     let mut display_pending = Vec::new();
@@ -602,7 +659,7 @@ fn read_output<R: Read>(
             if !display_pending.is_empty() {
                 let text = String::from_utf8_lossy(&display_pending).into_owned();
                 if display_connected {
-                    notify(&events, RunEvent::Output { job, text });
+                    notify(events, RunEvent::Output { job, text });
                 }
             }
             return Ok(());
@@ -616,7 +673,7 @@ fn read_output<R: Read>(
             Ok(text) => {
                 if !text.is_empty() && display_connected {
                     display_connected = notify(
-                        &events,
+                        events,
                         RunEvent::Output {
                             job: job.clone(),
                             text: text.to_owned(),
@@ -630,7 +687,13 @@ fn read_output<R: Read>(
                 if valid > 0 {
                     let text = String::from_utf8_lossy(&display_pending[..valid]).into_owned();
                     if display_connected {
-                        display_connected = notify(&events, RunEvent::Output { job: job.clone(), text });
+                        display_connected = notify(
+                            events,
+                            RunEvent::Output {
+                                job: job.clone(),
+                                text,
+                            },
+                        );
                     }
                     display_pending.drain(..valid);
                 }
@@ -638,7 +701,13 @@ fn read_output<R: Read>(
             Err(_) => {
                 let text = String::from_utf8_lossy(&display_pending).into_owned();
                 if display_connected {
-                    display_connected = notify(&events, RunEvent::Output { job: job.clone(), text });
+                    display_connected = notify(
+                        events,
+                        RunEvent::Output {
+                            job: job.clone(),
+                            text,
+                        },
+                    );
                 }
                 display_pending.clear();
             }
@@ -649,9 +718,12 @@ fn read_output<R: Read>(
 fn resolved_command(job: &Job) -> Result<Vec<String>, String> {
     let mut command = job.command.clone();
     if command[0] == "sup-rust-update" {
-        let executable =
-            std::env::current_exe().map_err(|error| format!("cannot resolve current executable: {error}"))?;
-        let helper = executable.parent().unwrap_or(Path::new(".")).join("sup-rust-update");
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("cannot resolve current executable: {error}"))?;
+        let helper = executable
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("sup-rust-update");
         if !helper.is_file() {
             return Err("sup-rust-update helper is missing; build or install all binaries".into());
         }
@@ -664,10 +736,17 @@ fn command_exists(command: &str) -> bool {
     if command.contains('/') {
         return Path::new(command).is_file();
     }
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(command).is_file()))
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(command).is_file()))
 }
 
-fn failed(job: &Job, reason: &str, exit_code: Option<i32>, log_path: Option<PathBuf>, elapsed: Duration) -> JobResult {
+fn failed(
+    job: &Job,
+    reason: &str,
+    exit_code: Option<i32>,
+    log_path: Option<PathBuf>,
+    elapsed: Duration,
+) -> JobResult {
     JobResult {
         job: job.clone(),
         status: JobStatus::Failed,

@@ -1,4 +1,5 @@
 mod output;
+mod render;
 mod summary;
 
 use crate::auth::{AuthRequest, Password, PasswordReply, PlainPrompt};
@@ -9,16 +10,16 @@ use crossterm::execute;
 use output::OutputParser;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+pub use render::render;
+use render::render_password;
 pub use summary::{SummaryOptions, print_summary};
 
 const HISTORY_EVENTS: usize = 10_000;
@@ -85,7 +86,10 @@ impl OutputRecord {
                 .iter()
                 .enumerate()
                 .map(|(index, run)| {
-                    let end = self.styles.get(index + 1).map_or(self.text.len(), |next| next.start);
+                    let end = self
+                        .styles
+                        .get(index + 1)
+                        .map_or(self.text.len(), |next| next.start);
                     Span::styled(&self.text[run.start..end], run.style)
                 })
                 .collect::<Vec<_>>(),
@@ -129,7 +133,9 @@ impl JobPane {
         let first = self.pending.unwrap_or(self.records.len());
         let mut current = self.pending.take();
         if let Some(index) = current {
-            self.bytes = self.bytes.saturating_sub(self.records[index].storage_bytes());
+            self.bytes = self
+                .bytes
+                .saturating_sub(self.records[index].storage_bytes());
         }
 
         // Ordinary pipe chunks fit completely; oversized events reserve diagnostic space.
@@ -324,7 +330,11 @@ impl Dashboard {
             let oldest = self
                 .panes
                 .iter()
-                .filter_map(|(name, pane)| pane.records.front().map(|record| (name.clone(), record.age)))
+                .filter_map(|(name, pane)| {
+                    pane.records
+                        .front()
+                        .map(|record| (name.clone(), record.age))
+                })
                 .min_by_key(|(_, age)| *age);
             let Some((name, _)) = oldest else { break };
             if let Some(pane) = self.panes.get_mut(&name) {
@@ -345,19 +355,28 @@ impl Dashboard {
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        if let Some(pane) = self.focus.as_ref().and_then(|name| self.panes.get_mut(name)) {
+        if let Some(pane) = self
+            .focus
+            .as_ref()
+            .and_then(|name| self.panes.get_mut(name))
+        {
             if pane.records.is_empty() {
                 return;
             }
 
             let current = pane.anchor.unwrap_or(pane.records.len() - 1) as isize;
-            pane.anchor = Some((current + delta).clamp(0, pane.records.len() as isize - 1) as usize);
+            pane.anchor =
+                Some((current + delta).clamp(0, pane.records.len() as isize - 1) as usize);
             pane.following = false;
         }
     }
 
     pub fn resume(&mut self) {
-        if let Some(pane) = self.focus.as_ref().and_then(|name| self.panes.get_mut(name)) {
+        if let Some(pane) = self
+            .focus
+            .as_ref()
+            .and_then(|name| self.panes.get_mut(name))
+        {
             pane.following = true;
             pane.anchor = None;
         }
@@ -408,227 +427,6 @@ impl Dashboard {
     }
 }
 
-pub fn render(frame: &mut ratatui::Frame<'_>, dashboard: &mut Dashboard, jobs: &[Job]) {
-    dashboard.expire_completed(Instant::now());
-    let area = frame.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    frame.render_widget(
-        Block::default().style(Style::default().fg(tokyo_fg()).bg(tokyo_bg())),
-        area,
-    );
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
-        .split(area);
-    render_title(frame, vertical[0], dashboard, jobs, &dashboard.statuses);
-    let job_count = jobs.len().min(6).min(vertical[1].height.saturating_sub(11) as usize);
-    let job_rows = if job_count > 0 { job_count as u16 + 3 } else { 0 };
-    let middle = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(job_rows), Constraint::Min(0)])
-        .split(vertical[1]);
-    render_jobs(frame, middle[0], jobs, &dashboard.statuses, job_count);
-    render_panes(frame, middle[1], dashboard, jobs);
-    render_hint(frame, vertical[2], dashboard);
-}
-
-fn render_title(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    dashboard: &Dashboard,
-    jobs: &[Job],
-    statuses: &HashMap<String, String>,
-) {
-    let title = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " SUP ",
-            Style::default()
-                .fg(tokyo_bg())
-                .bg(tokyo_cyan())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                " {} jobs · {} running · {} failed · {} events ",
-                jobs.len(),
-                statuses.values().filter(|status| status.as_str() == "running").count(),
-                statuses.values().filter(|status| status.as_str() == "failed").count(),
-                dashboard.records
-            ),
-            Style::default().fg(tokyo_blue()),
-        ),
-    ]));
-    frame.render_widget(title, area);
-}
-
-fn render_jobs(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    jobs: &[Job],
-    statuses: &HashMap<String, String>,
-    job_count: usize,
-) {
-    if job_count == 0 {
-        return;
-    }
-    let mut ordered: Vec<&Job> = jobs.iter().collect();
-    ordered.sort_by_key(|job| match statuses.get(&job.name).map(String::as_str) {
-        Some("running") => 0,
-        Some("failed") => 1,
-        _ => 2,
-    });
-    let rows = ordered.into_iter().take(job_count).map(|job| {
-        let status = statuses.get(&job.name).cloned().unwrap_or_else(|| "queued".to_owned());
-        let color = status_color(&status);
-        Row::new(vec![job.label.clone(), job.name.clone(), status]).style(Style::default().fg(color))
-    });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(42),
-            Constraint::Percentage(36),
-            Constraint::Percentage(22),
-        ],
-    )
-    .header(
-        Row::new(vec!["Job", "Name", "State"]).style(Style::default().fg(tokyo_blue()).add_modifier(Modifier::BOLD)),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(tokyo_panel())),
-    );
-    frame.render_widget(table, area);
-}
-
-fn render_panes(frame: &mut ratatui::Frame<'_>, area: Rect, dashboard: &mut Dashboard, jobs: &[Job]) {
-    let active: Vec<&Job> = jobs
-        .iter()
-        .filter(|job| dashboard.panes.contains_key(&job.name))
-        .collect();
-    let (max_columns, max_rows) = if area.width < 36 || area.height < 8 {
-        (1, 1)
-    } else {
-        ((area.width / 36) as usize, (area.height / 8) as usize)
-    };
-    dashboard.capacity = max_columns * max_rows;
-    if active.is_empty() {
-        dashboard.focus = None;
-        dashboard.visible.clear();
-        dashboard.page = 0;
-        frame.render_widget(
-            Paragraph::new(" Waiting for jobs · finished panes close automatically "),
-            area,
-        );
-        return;
-    }
-
-    let focus_index = active
-        .iter()
-        .position(|job| Some(&job.name) == dashboard.focus.as_ref());
-    let focus_index = focus_index.unwrap_or_else(|| (dashboard.page * dashboard.capacity).min(active.len() - 1));
-    dashboard.focus = Some(active[focus_index].name.clone());
-    dashboard.page = focus_index / dashboard.capacity;
-    let visible: Vec<&Job> = active
-        .into_iter()
-        .skip(dashboard.page * dashboard.capacity)
-        .take(dashboard.capacity)
-        .collect();
-    dashboard.visible = visible.iter().map(|job| job.name.clone()).collect();
-    let columns = max_columns.min(visible.len());
-    let rows = visible.len().div_ceil(columns);
-    let row_areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(vec![Constraint::Fill(1); rows])
-        .split(area);
-    for (row, row_jobs) in visible.chunks(columns).enumerate() {
-        let cells = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(vec![Constraint::Fill(1); row_jobs.len()])
-            .split(row_areas[row]);
-        for (column, job) in row_jobs.iter().enumerate() {
-            if let Some(pane) = dashboard.panes.get_mut(&job.name) {
-                render_pane(
-                    frame,
-                    cells[column],
-                    pane,
-                    job,
-                    dashboard.focus.as_ref() == Some(&job.name),
-                );
-            }
-        }
-    }
-}
-
-fn render_pane(frame: &mut ratatui::Frame<'_>, area: Rect, pane: &mut JobPane, job: &Job, focused: bool) {
-    let state = pane.completion.as_ref().map_or_else(
-        || if pane.following { "live" } else { "paused" },
-        |completion| completion.status.as_str(),
-    );
-    let marker = if focused { "* " } else { "" };
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {marker}{} ({}) · {state} ", job.label, job.name),
-            Style::default().fg(tokyo_fg()),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if focused { tokyo_cyan() } else { tokyo_panel() }));
-    let inner = block.inner(area);
-    pane.height = inner.height as usize;
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let last = pane.anchor.unwrap_or_else(|| pane.records.len().saturating_sub(1));
-    let start = last.saturating_add(1).saturating_sub(pane.height);
-    let lines: Vec<Line<'_>> = pane
-        .records
-        .iter()
-        .skip(start)
-        .take(last.saturating_sub(start) + 1)
-        .map(OutputRecord::line)
-        .collect();
-    let mut padded = vec![Line::default(); pane.height.saturating_sub(lines.len())];
-    padded.extend(lines);
-    frame.render_widget(Paragraph::new(padded).alignment(Alignment::Left), inner);
-    if let Some(completion) = &pane.completion {
-        let symbol = match completion.status.as_str() {
-            "succeeded" => "✓ ",
-            "failed" => "✗ ",
-            _ => "",
-        };
-        frame.render_widget(Clear, inner);
-        frame.render_widget(Block::default().style(Style::default().bg(tokyo_panel())), inner);
-        let badge = Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1);
-        frame.render_widget(
-            Paragraph::new(format!("{symbol}{}", completion.status))
-                .alignment(Alignment::Center)
-                .style(
-                    Style::default()
-                        .fg(status_color(&completion.status))
-                        .bg(tokyo_panel())
-                        .add_modifier(Modifier::BOLD),
-                ),
-            badge,
-        );
-    }
-}
-
-fn render_hint(frame: &mut ratatui::Frame<'_>, area: Rect, dashboard: &Dashboard) {
-    let pages = dashboard.panes.len().div_ceil(dashboard.capacity.max(1)).max(1);
-    let hidden = dashboard.panes.len().saturating_sub(dashboard.visible.len());
-    let hint = format!(
-        " {}/{} · {hidden} hidden  [] pages  Tab focus  ↑↓/Pg scroll  End follow  ^C cancel ",
-        dashboard.page + 1,
-        pages
-    );
-    frame.render_widget(Paragraph::new(hint).style(Style::default().fg(tokyo_muted())), area);
-}
-
 /// Run the interactive dashboard or its plain terminal fallback until the runner finishes.
 ///
 /// # Errors
@@ -636,9 +434,9 @@ fn render_hint(frame: &mut ratatui::Frame<'_>, area: Rect, dashboard: &Dashboard
 /// Returns an error when terminal setup, rendering, or input fails.
 pub fn run(
     jobs: &[Job],
-    event_rx: Receiver<RunEvent>,
-    auth_rx: Receiver<AuthRequest>,
-    cancellation: Cancellation,
+    event_rx: &Receiver<RunEvent>,
+    auth_rx: &Receiver<AuthRequest>,
+    cancellation: &Cancellation,
     force_plain: bool,
 ) -> Result<Option<std::path::PathBuf>, String> {
     if force_plain || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
@@ -651,7 +449,7 @@ pub fn run(
     let mut disconnected = false;
     let mut last_draw = Instant::now();
     loop {
-        disconnected |= collect_run_events(&event_rx, &mut dashboard, &mut log_dir);
+        disconnected |= collect_run_events(event_rx, &mut dashboard, &mut log_dir);
         if password.is_none()
             && let Ok(request) = auth_rx.try_recv()
             && request.is_active()
@@ -684,15 +482,20 @@ pub fn run(
                 .map_err(|error| error.to_string())?;
             last_draw = Instant::now();
         }
-        if disconnected && dashboard.panes.values().all(|pane| pane.completion.is_none()) {
+        if disconnected
+            && dashboard
+                .panes
+                .values()
+                .all(|pane| pane.completion.is_none())
+        {
             break;
         }
         if event::poll(Duration::from_millis(15)).map_err(|error| error.to_string())? {
             handle_terminal_event(
-                event::read().map_err(|error| error.to_string())?,
+                &event::read().map_err(|error| error.to_string())?,
                 &mut password,
                 &mut dashboard,
-                &cancellation,
+                cancellation,
             )?;
         }
         if password.is_none()
@@ -734,22 +537,28 @@ fn collect_run_events(
 }
 
 fn handle_terminal_event(
-    input: Event,
+    input: &Event,
     password: &mut Option<(AuthRequest, Password)>,
     dashboard: &mut Dashboard,
     cancellation: &Cancellation,
 ) -> Result<(), String> {
     match input {
         Event::Key(key) => match password.take() {
-            Some((request, secret)) => handle_password_key(key, request, secret, password, cancellation)?,
-            None => handle_dashboard_key(key, dashboard, cancellation),
+            Some((request, secret)) => {
+                handle_password_key(*key, request, secret, password, cancellation)?
+            }
+            None => handle_dashboard_key(*key, dashboard, cancellation),
         },
         Event::Mouse(mouse) if password.is_none() => match mouse.kind {
             MouseEventKind::ScrollUp => dashboard.scroll(-3),
             MouseEventKind::ScrollDown => dashboard.scroll(3),
             _ => {}
         },
-        Event::Mouse(_) | Event::Resize(_, _) | Event::FocusGained | Event::FocusLost | Event::Paste(_) => {}
+        Event::Mouse(_)
+        | Event::Resize(_, _)
+        | Event::FocusGained
+        | Event::FocusLost
+        | Event::Paste(_) => {}
     }
     Ok(())
 }
@@ -772,10 +581,17 @@ fn handle_password_key(
             secret.backspace();
             *password = Some((request, secret));
         }
-        KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             let mut buffer = [0; 4];
             let encoded = ch.encode_utf8(&mut buffer);
-            let append_failed = encoded.as_bytes().iter().any(|byte| secret.push(*byte).is_err());
+            let append_failed = encoded
+                .as_bytes()
+                .iter()
+                .any(|byte| secret.push(*byte).is_err());
             buffer.zeroize();
             if append_failed {
                 request.one_use_reply.respond(PasswordReply::Cancel);
@@ -789,9 +605,15 @@ fn handle_password_key(
     Ok(())
 }
 
-fn handle_dashboard_key(key: crossterm::event::KeyEvent, dashboard: &mut Dashboard, cancellation: &Cancellation) {
+fn handle_dashboard_key(
+    key: crossterm::event::KeyEvent,
+    dashboard: &mut Dashboard,
+    cancellation: &Cancellation,
+) {
     match key.code {
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => cancellation.cancel(),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            cancellation.cancel()
+        }
         KeyCode::Up => dashboard.scroll(-1),
         KeyCode::Down => dashboard.scroll(1),
         KeyCode::PageUp => dashboard.scroll(-dashboard.page_height()),
@@ -806,9 +628,9 @@ fn handle_dashboard_key(key: crossterm::event::KeyEvent, dashboard: &mut Dashboa
 }
 
 fn plain_run(
-    event_rx: Receiver<RunEvent>,
-    auth_rx: Receiver<AuthRequest>,
-    cancellation: Cancellation,
+    event_rx: &Receiver<RunEvent>,
+    auth_rx: &Receiver<AuthRequest>,
+    cancellation: &Cancellation,
 ) -> Result<Option<std::path::PathBuf>, String> {
     let mut prompt = PlainPrompt::new();
     let mut log_dir = None;
@@ -816,7 +638,7 @@ fn plain_run(
     loop {
         while let Ok(request) = auth_rx.try_recv() {
             if io::stdin().is_terminal() {
-                prompt.respond(request, &cancellation);
+                prompt.respond(request, cancellation);
             } else {
                 request.one_use_reply.respond(PasswordReply::Cancel);
                 eprintln!("sup: interactive password dialog unavailable without a terminal");
@@ -837,85 +659,6 @@ fn plain_run(
         }
     }
     Ok(log_dir)
-}
-
-fn render_password(frame: &mut ratatui::Frame<'_>, job: &str, prompt: &str, length: usize) {
-    let area = frame.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    if area.width < 8 || area.height < 4 {
-        frame.render_widget(
-            Paragraph::new(format!("{job} password: {}", "•".repeat(length)))
-                .style(Style::default().fg(tokyo_fg()).bg(tokyo_panel())),
-            area,
-        );
-        return;
-    }
-    let width = area.width.min(62).saturating_sub(2);
-    let height = 5.min(area.height);
-    let rect = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let block = Block::default()
-        .title(" Authentication ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(tokyo_purple()));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    let content = vec![
-        Line::from(format!("{job} · {prompt}")),
-        Line::from(format!("{}  Enter submit · Esc cancel", "•".repeat(length))),
-    ];
-    frame.render_widget(Paragraph::new(content), inner);
-}
-
-fn tokyo_bg() -> Color {
-    Color::Rgb(26, 27, 38)
-}
-
-fn status_color(status: &str) -> Color {
-    match status {
-        "running" => tokyo_cyan(),
-        "failed" => tokyo_red(),
-        "succeeded" => tokyo_green(),
-        _ => tokyo_muted(),
-    }
-}
-
-fn tokyo_panel() -> Color {
-    Color::Rgb(36, 40, 59)
-}
-
-fn tokyo_blue() -> Color {
-    Color::Rgb(122, 162, 247)
-}
-
-fn tokyo_cyan() -> Color {
-    Color::Rgb(125, 207, 255)
-}
-
-fn tokyo_green() -> Color {
-    Color::Rgb(158, 206, 106)
-}
-
-fn tokyo_red() -> Color {
-    Color::Rgb(247, 118, 142)
-}
-
-fn tokyo_purple() -> Color {
-    Color::Rgb(187, 154, 247)
-}
-
-fn tokyo_fg() -> Color {
-    Color::Rgb(192, 202, 245)
-}
-
-fn tokyo_muted() -> Color {
-    Color::Rgb(143, 151, 199)
 }
 
 struct TerminalGuard {
@@ -990,134 +733,4 @@ fn restore_screen(output: &mut impl Write) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Dashboard, SummaryOptions, print_summary};
-    use crate::config::{AuthMode, Job};
-    use crate::runner::{JobResult, JobStatus, RunEvent};
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    fn report_results(directory: &Path) -> Vec<JobResult> {
-        [
-            ("missing", JobStatus::Failed, None, None),
-            ("zero", JobStatus::Failed, Some(0), Some(directory.join("output.log"))),
-            (
-                "unreadable",
-                JobStatus::Failed,
-                None,
-                Some(directory.join("absent.log")),
-            ),
-            ("after", JobStatus::Failed, Some(4), Some(directory.join("output.log"))),
-            ("skip", JobStatus::Skipped, None, None),
-            ("cancel", JobStatus::Cancelled, None, None),
-        ]
-        .into_iter()
-        .map(|(name, status, exit_code, log_path)| JobResult {
-            job: Job {
-                name: name.to_owned(),
-                label: format!("Label {name}"),
-                phase: "core".to_owned(),
-                command: vec!["/bin/true".to_owned()],
-                required_commands: Vec::new(),
-                required_paths: Vec::new(),
-                required_env: Vec::new(),
-                optional: false,
-                log_name: format!("{name}.log"),
-                auth: AuthMode::None,
-            },
-            status,
-            exit_code,
-            elapsed: Duration::ZERO,
-            log_path,
-            reason: format!("because {name}"),
-        })
-        .collect()
-    }
-
-    #[test]
-    fn completion_holds_pane_until_deadline_then_releases_history_and_focus() {
-        let results = report_results(Path::new("unused"));
-        let jobs: Vec<Job> = results[..2].iter().map(|result| result.job.clone()).collect();
-        let mut dashboard = Dashboard::new(&jobs);
-        for job in &jobs {
-            dashboard.apply_event(RunEvent::Started(job.name.clone()));
-            dashboard.apply_event(RunEvent::Output {
-                job: job.name.clone(),
-                text: "retained output\n".to_owned(),
-            });
-        }
-
-        let before = Instant::now();
-        dashboard.apply_event(RunEvent::Finished(Box::new(results[0].clone())));
-        let after = Instant::now();
-        let deadline = dashboard.panes[&jobs[0].name].completion.as_ref().unwrap().expires_at;
-        assert!(deadline >= before + Duration::from_millis(500));
-        assert!(deadline <= after + Duration::from_millis(500));
-        let bytes = dashboard.bytes;
-        dashboard.expire_completed(deadline - Duration::from_millis(1));
-        assert!(dashboard.pane(&jobs[0].name).is_some());
-        assert_eq!(dashboard.bytes, bytes);
-        assert_eq!(dashboard.focused_job(), Some(jobs[0].name.as_str()));
-        assert_eq!(dashboard.statuses[&jobs[0].name], "failed");
-        dashboard.expire_completed(deadline);
-        assert!(dashboard.pane(&jobs[0].name).is_none());
-        assert_eq!(dashboard.focused_job(), Some(jobs[1].name.as_str()));
-        assert_eq!(dashboard.bytes, dashboard.panes[&jobs[1].name].bytes);
-        assert_eq!(dashboard.records, 1);
-    }
-
-    #[test]
-    fn failure_report_handles_missing_zero_codes_and_unreadable_logs() {
-        // A child test process captures the actual public stdout/stderr contract.
-        if let Some(directory) = std::env::var_os("SUP_REPORT_FIXTURE") {
-            let tail = std::env::var("SUP_REPORT_TAIL").unwrap().parse().unwrap();
-            let options = SummaryOptions {
-                home: PathBuf::new(),
-                elapsed: Duration::ZERO,
-                tail_lines: tail,
-                copy_failure_report: false,
-                color: false,
-            };
-            print_summary(&report_results(Path::new(&directory)), None, &options);
-            return;
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let raw = format!("{}\n\x1b[31mlast-one\x1b[0m\nlast-two\n", "early\n".repeat(20_000));
-        std::fs::write(directory.path().join("output.log"), &raw).unwrap();
-        for tail in [2, 0] {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "display::tests::failure_report_handles_missing_zero_codes_and_unreadable_logs",
-                    "--nocapture",
-                ])
-                .env("SUP_REPORT_FIXTURE", directory.path())
-                .env("SUP_REPORT_TAIL", tail.to_string())
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            let report = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                report.contains("✗ Label missing (missing) · 0.0s\n   reason  because missing\n"),
-                "{report}"
-            );
-            assert!(report.contains("✗ Label zero (zero) · exit 0 · 0.0s\n"), "{report}");
-            assert!(report.contains("✗ Label after (after) · exit 4 · 0.0s\n"), "{report}");
-            assert_eq!(report.contains("cannot read log"), tail == 2, "{report}");
-            assert_eq!(
-                report.matches("   │ last-one\n   │ last-two\n").count(),
-                if tail == 2 { 2 } else { 0 }
-            );
-            assert!(!report.contains("early"));
-            assert!(!report.contains('\x1b'));
-            assert!(!report.contains("Label skip"));
-            assert!(!report.contains("Label cancel"));
-            assert_eq!(
-                std::fs::read_to_string(directory.path().join("output.log")).unwrap(),
-                raw
-            );
-        }
-    }
-}
+mod tests;

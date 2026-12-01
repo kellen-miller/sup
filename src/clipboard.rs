@@ -11,7 +11,8 @@ use std::process::{Command, Stdio};
 ///
 /// Returns an error when a clipboard command fails, or no command exists and stdout is not a terminal.
 pub fn copy(text: &str) -> Result<&'static str, String> {
-    let remote = std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some();
+    let remote =
+        std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some();
     let mut candidates: Vec<(&'static str, &'static [&'static str])> = Vec::new();
     if !remote {
         if cfg!(target_os = "macos") {
@@ -70,12 +71,17 @@ fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let block = chunk.iter().enumerate().fold(0_u32, |block, (index, byte)| {
-            block | u32::from(*byte) << (16 - 8 * index)
-        });
+        let block = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |block, (index, byte)| {
+                block | u32::from(*byte) << (16 - 8 * index)
+            });
         for position in 0..4 {
             if position <= chunk.len() {
-                encoded.push(char::from(ALPHABET[(block >> (18 - 6 * position) & 0x3f) as usize]));
+                encoded.push(char::from(
+                    ALPHABET[(block >> (18 - 6 * position) & 0x3f) as usize],
+                ));
             } else {
                 encoded.push('=');
             }
