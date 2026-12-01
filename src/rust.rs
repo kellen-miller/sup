@@ -101,8 +101,14 @@ fn remove_obsolete_toolchains() -> i32 {
 
 /// Runs a read-only rustup query; on failure, reports rustup's stderr and returns its exit code.
 fn rustup_stdout(args: &[&str], action: &str) -> Result<String, i32> {
-    match Command::new("rustup").args(args).stdin(Stdio::null()).output() {
-        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+    match Command::new("rustup")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
         Ok(output) => {
             eprint!("{}", String::from_utf8_lossy(&output.stderr));
             Err(output.status.code().unwrap_or(1))

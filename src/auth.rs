@@ -1,22 +1,27 @@
 //! Per-run askpass broker. Secrets move through one-use replies and are never cached.
+mod prompt;
+mod sudo;
+
 use crate::config::{AuthMode, Job};
 use crate::runner::Cancellation;
 use nix::sys::resource::{Resource, setrlimit};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use zeroize::{Zeroize, Zeroizing};
+
+pub use prompt::PlainPrompt;
+use sudo::sudo_status;
 
 const SECRET_CAPACITY: usize = 1024;
 const PROMPT_CAPACITY: usize = 2048;
@@ -174,7 +179,8 @@ impl AuthSession {
             .unwrap_or(Path::new("."))
             .join("sup-askpass");
         if !helper.is_absolute()
-            || !fs::metadata(&helper).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            || !fs::metadata(&helper)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         {
             return Err(
                 "sup-askpass is missing or not executable; run cargo build --bins or reinstall all binaries together"
@@ -186,8 +192,14 @@ impl AuthSession {
         let (directory, socket, listener) = create_broker_socket()?;
         let state = Arc::new(Mutex::new(BrokerState::default()));
         let stopped = Arc::new(AtomicBool::new(false));
-        let broker = start_broker(listener, state.clone(), stopped.clone(), requests, cancellation.clone());
-        let refresh = start_refresh(state.clone(), stopped.clone(), cancellation);
+        let broker = start_broker(
+            listener,
+            Arc::clone(&state),
+            Arc::clone(&stopped),
+            requests,
+            cancellation.clone(),
+        );
+        let refresh = start_refresh(Arc::clone(&state), Arc::clone(&stopped), cancellation);
         Ok(Self {
             directory: Some(directory),
             socket,
@@ -204,7 +216,7 @@ impl AuthSession {
     pub fn register(&self, job: &Job) -> Result<JobAuthorization, String> {
         let mut authorization = JobAuthorization {
             token: None,
-            state: self.state.clone(),
+            state: Arc::clone(&self.state),
             helper: PathBuf::new(),
         };
         if job.auth == AuthMode::None {
@@ -216,7 +228,8 @@ impl AuthSession {
         }
 
         let mut random = [0; 32];
-        getrandom::fill(&mut random).map_err(|error| format!("cannot create auth token: {error}"))?;
+        getrandom::fill(&mut random)
+            .map_err(|error| format!("cannot create auth token: {error}"))?;
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.jobs.insert(
@@ -228,7 +241,9 @@ impl AuthSession {
             },
         );
         // Drop owns cleanup from here, including after a failed link.
-        authorization.helper = self.socket.with_file_name(format!("{HELPER_PREFIX}{token}"));
+        authorization.helper = self
+            .socket
+            .with_file_name(format!("{HELPER_PREFIX}{token}"));
         authorization.token = Some(token);
         drop(state);
         std::os::unix::fs::symlink(&self.helper, &authorization.helper)
@@ -270,7 +285,14 @@ fn create_broker_socket() -> Result<(TempDir, PathBuf, UnixListener), String> {
         .tempdir_in(temporary_root)
         .map_err(|error| format!("cannot create auth directory: {error}"))?;
     // Darwin sockaddr_un.sun_path is 104 bytes, including its trailing NUL.
-    if directory.path().join(SOCKET_NAME).as_os_str().as_encoded_bytes().len() >= 104 {
+    if directory
+        .path()
+        .join(SOCKET_NAME)
+        .as_os_str()
+        .as_encoded_bytes()
+        .len()
+        >= 104
+    {
         directory = tempfile::Builder::new()
             .prefix("sa-")
             .tempdir_in("/tmp")
@@ -280,10 +302,13 @@ fn create_broker_socket() -> Result<(TempDir, PathBuf, UnixListener), String> {
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("cannot secure auth directory: {error}"))?;
     let socket = directory.path().join(SOCKET_NAME);
-    let listener = UnixListener::bind(&socket).map_err(|error| format!("cannot bind auth socket: {error}"))?;
+    let listener =
+        UnixListener::bind(&socket).map_err(|error| format!("cannot bind auth socket: {error}"))?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
         .map_err(|error| format!("cannot secure auth socket: {error}"))?;
-    listener.set_nonblocking(true).map_err(|error| error.to_string())?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
     Ok((directory, socket, listener))
 }
 
@@ -306,18 +331,20 @@ fn start_broker(
                         io: SocketIo {
                             stream,
                             deadline: Instant::now() + IO_TIMEOUT,
-                            stopped: stopped.clone(),
+                            stopped: Arc::clone(&stopped),
                             cancellation: cancellation.clone(),
                         },
-                        state: state.clone(),
-                        dialog: dialog.clone(),
+                        state: Arc::clone(&state),
+                        dialog: Arc::clone(&dialog),
                         requests: requests.clone(),
-                        ids: ids.clone(),
+                        ids: Arc::clone(&ids),
                     };
                     clients.push(thread::spawn(move || drop(connection.respond())));
                 }
                 Ok(_) => {} // Connection limit: close immediately.
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
                 Err(_) => break,
             }
         }
@@ -350,10 +377,18 @@ fn start_refresh(
             let due = {
                 let state = state.lock().unwrap_or_else(|error| error.into_inner());
                 let due = state.probe_due.or(state.refresh_due);
-                due.filter(|due| *due <= Instant::now()).map(|_| state.generation)
+                due.filter(|due| *due <= Instant::now())
+                    .map(|_| state.generation)
             };
             if let Some(generation) = due {
-                let success = sudo_status(&["-n", "-v"], None, &state, &stopped, &cancellation, SUDO_TIMEOUT);
+                let success = sudo_status(
+                    &["-n", "-v"],
+                    None,
+                    &state,
+                    &stopped,
+                    &cancellation,
+                    SUDO_TIMEOUT,
+                );
                 let mut broker = state.lock().unwrap_or_else(|error| error.into_inner());
                 if broker.generation == generation {
                     broker.probe_due = None;
@@ -416,7 +451,8 @@ impl Drop for JobAuthorization {
 }
 
 fn disable_core_dumps() -> Result<(), String> {
-    setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|error| format!("cannot disable core dumps: {error}"))
+    setrlimit(Resource::RLIMIT_CORE, 0, 0)
+        .map_err(|error| format!("cannot disable core dumps: {error}"))
 }
 
 struct BrokerConnection {
@@ -433,7 +469,7 @@ impl BrokerConnection {
         let (token, name, mut prompt) = self.read_request()?;
         let dialog = Arc::clone(&self.dialog);
         let _dialog = acquire_dialog(&dialog, &self.io, &self.state, &token)?;
-        let outcome = self.request_password(token, name, &prompt);
+        let outcome = self.request_password(&token, name, &prompt);
         prompt.zeroize();
         outcome
     }
@@ -441,12 +477,17 @@ impl BrokerConnection {
     fn authenticate_peer(&self) -> io::Result<()> {
         self.io.stream.set_nonblocking(true)?;
         #[cfg(target_os = "macos")]
-        let uid = nix::unistd::getpeereid(&self.io.stream).map_err(io::Error::other)?.0;
+        let uid = nix::unistd::getpeereid(&self.io.stream)
+            .map_err(io::Error::other)?
+            .0;
         #[cfg(target_os = "linux")]
         let uid = nix::unistd::Uid::from_raw(
-            nix::sys::socket::getsockopt(&self.io.stream, nix::sys::socket::sockopt::PeerCredentials)
-                .map_err(io::Error::other)?
-                .uid(),
+            nix::sys::socket::getsockopt(
+                &self.io.stream,
+                nix::sys::socket::sockopt::PeerCredentials,
+            )
+            .map_err(io::Error::other)?
+            .uid(),
         );
         if uid != nix::unistd::getuid() {
             return Err(io::Error::other("auth peer rejected"));
@@ -488,7 +529,7 @@ impl BrokerConnection {
         Ok((token, name, prompt))
     }
 
-    fn request_password(&mut self, token: String, name: String, prompt: &[u8]) -> io::Result<()> {
+    fn request_password(&mut self, token: &str, name: String, prompt: &[u8]) -> io::Result<()> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let active = Arc::new(AtomicBool::new(true));
         let request = AuthRequest {
@@ -497,7 +538,7 @@ impl BrokerConnection {
             sanitized_prompt: sanitize_prompt(prompt),
             one_use_reply: PasswordResponder { sender: reply },
             deadline: self.io.deadline,
-            active: active.clone(),
+            active: Arc::clone(&active),
         };
         let outcome = if self.requests.try_send(request).is_err() {
             Err(io::Error::other("authentication reader unavailable"))
@@ -507,12 +548,14 @@ impl BrokerConnection {
                     break Err(error);
                 }
 
-                if !self.job_active(&token) || self.io.disconnected() {
+                if !self.job_active(token) || self.io.disconnected() {
                     break Err(io::Error::other("auth job ended"));
                 }
 
                 match receiver.recv_timeout(Duration::from_millis(20)) {
-                    Ok(PasswordReply::Submit(password)) => break self.deliver_password(&token, password),
+                    Ok(PasswordReply::Submit(password)) => {
+                        break self.deliver_password(token, password);
+                    }
                     Ok(PasswordReply::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                         break Err(io::Error::other("authentication cancelled"));
                     }
@@ -523,7 +566,7 @@ impl BrokerConnection {
         active.store(false, Ordering::SeqCst);
         if outcome.is_err() {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = state.jobs.get_mut(&token) {
+            if let Some(job) = state.jobs.get_mut(token) {
                 job.cancelled = Some("authentication cancelled, unavailable, or expired".into());
             }
         }
@@ -534,7 +577,11 @@ impl BrokerConnection {
     fn deliver_password(&mut self, token: &str, password: Password) -> io::Result<()> {
         // Serialize authorization with revocation; the bounded write never stores the secret.
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.jobs.get(token).is_some_and(|job| job.cancelled.is_none()) {
+        if !state
+            .jobs
+            .get(token)
+            .is_some_and(|job| job.cancelled.is_none())
+        {
             drop(password);
             return Err(io::Error::other("auth job ended"));
         }
@@ -599,7 +646,10 @@ struct SocketIo {
 
 impl SocketIo {
     fn check(&self) -> io::Result<()> {
-        if self.stopped.load(Ordering::SeqCst) || self.cancellation.is_cancelled() || Instant::now() >= self.deadline {
+        if self.stopped.load(Ordering::SeqCst)
+            || self.cancellation.is_cancelled()
+            || Instant::now() >= self.deadline
+        {
             return Err(io::Error::other("authentication cancelled or expired"));
         }
 
@@ -627,7 +677,12 @@ impl SocketIo {
                 Ok(count) => {
                     bytes = &mut bytes[count..];
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => return Err(error),
@@ -645,7 +700,12 @@ impl SocketIo {
                 Ok(count) => {
                     bytes = &bytes[count..];
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => return Err(error),
@@ -711,12 +771,15 @@ pub fn askpass(invoked_as: &Path, prompt: &str) -> Result<(), String> {
         .and_then(|name| name.strip_prefix(HELPER_PREFIX))
         .ok_or("authentication-bootstrap error: missing private broker coordinates")?;
     let socket = invoked_as.with_file_name(SOCKET_NAME);
-    if !invoked_as.is_absolute() || token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !invoked_as.is_absolute()
+        || token.len() != 64
+        || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err("authentication-bootstrap error: invalid broker coordinates".into());
     }
 
-    let address =
-        nix::sys::socket::UnixAddr::new(&socket).map_err(|_| "authentication-bootstrap error: invalid socket path")?;
+    let address = nix::sys::socket::UnixAddr::new(&socket)
+        .map_err(|_| "authentication-bootstrap error: invalid socket path")?;
     let descriptor = nix::sys::socket::socket(
         nix::sys::socket::AddressFamily::Unix,
         nix::sys::socket::SockType::Stream,
@@ -771,237 +834,4 @@ pub fn askpass(invoked_as: &Path, prompt: &str) -> Result<(), String> {
         .and_then(|()| stdout.flush())
         .map_err(|_| "cannot deliver authentication response")?;
     Ok(())
-}
-
-// One process owner reaps preflight, probe and keepalive children, including stopped groups.
-fn sudo_status(
-    arguments: &[&str],
-    authorization: Option<&JobAuthorization>,
-    state: &Mutex<BrokerState>,
-    stopped: &AtomicBool,
-    cancellation: &Cancellation,
-    timeout: Duration,
-) -> bool {
-    // Do not start a refresh after the last privileged registration has ended.
-    let active = state.lock().unwrap_or_else(|e| e.into_inner());
-    if stopped.load(Ordering::SeqCst)
-        || cancellation.is_cancelled()
-        || !active.jobs.values().any(|job| job.cancelled.is_none())
-        || authorization.is_some_and(|authorization| {
-            authorization
-                .token
-                .as_ref()
-                .and_then(|token| active.jobs.get(token))
-                .is_none_or(|job| job.cancelled.is_some())
-        })
-    {
-        return false;
-    }
-
-    let mut command = Command::new("sudo");
-    command
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_remove("SUDO_ASKPASS")
-        .process_group(0);
-    if let Some(authorization) = authorization {
-        authorization.configure(&mut command);
-    }
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    drop(active);
-    drop(command);
-    let pid = child.id() as i32;
-    drop(child);
-    cancellation.register(pid);
-    let success = monitor_sudo(pid, authorization, state, stopped, cancellation, timeout);
-    cancellation.unregister(pid);
-    success
-}
-
-fn monitor_sudo(
-    pid: i32,
-    authorization: Option<&JobAuthorization>,
-    state: &Mutex<BrokerState>,
-    stopped: &AtomicBool,
-    cancellation: &Cancellation,
-    timeout: Duration,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    let mut terminate_at = None;
-    let mut success = false;
-    let mut reaped = false;
-    loop {
-        let no_jobs = state.lock().unwrap_or_else(|e| e.into_inner()).jobs.is_empty();
-        let cancelled = cancellation.is_cancelled()
-            || stopped.load(Ordering::SeqCst)
-            || no_jobs
-            || authorization.is_some_and(|authorization| authorization.failure().is_some());
-        if (cancelled || Instant::now() >= deadline) && terminate_at.is_none() {
-            // SAFETY: `pid` is the process-group id assigned by `CommandExt::process_group(0)`.
-            unsafe {
-                libc::kill(-pid, libc::SIGCONT);
-                libc::kill(-pid, libc::SIGTERM);
-            }
-            terminate_at = Some(Instant::now() + Duration::from_millis(100));
-        }
-
-        let mut status = 0;
-        let waited = if reaped {
-            0
-        } else {
-            // SAFETY: This function owns and reaps the child identified by `pid`.
-            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) }
-        };
-        if waited == pid {
-            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                reaped = true;
-                success = terminate_at.is_none() && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-            } else if libc::WIFSTOPPED(status) {
-                // SAFETY: Resume the stopped child group identified by the owned `pid`.
-                unsafe {
-                    libc::kill(-pid, libc::SIGCONT);
-                    libc::kill(-pid, libc::SIGTERM);
-                }
-                terminate_at = Some(Instant::now() + Duration::from_millis(100));
-            }
-        } else if waited == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            reaped = true;
-        }
-
-        if terminate_at.is_some_and(|at| Instant::now() >= at) {
-            // SAFETY: `pid` remains the process-group id until the child is reaped.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            terminate_at = None;
-            if reaped {
-                break;
-            }
-        }
-
-        if reaped && terminate_at.is_none() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    success
-}
-
-/// Production plain-mode consumer. Terminal state and all input buffers have one owner.
-pub struct PlainPrompt {
-    tty: Option<File>,
-}
-
-impl Default for PlainPrompt {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PlainPrompt {
-    pub fn new() -> Self {
-        Self {
-            tty: if std::io::stdin().is_terminal() {
-                OpenOptions::new().read(true).write(true).open("/dev/tty").ok()
-            } else {
-                None
-            },
-        }
-    }
-
-    pub fn respond(&mut self, request: AuthRequest, cancellation: &Cancellation) {
-        let reply = self.read(&request, cancellation).unwrap_or(PasswordReply::Cancel);
-        request.one_use_reply.respond(reply);
-    }
-
-    fn read(&mut self, request: &AuthRequest, cancellation: &Cancellation) -> io::Result<PasswordReply> {
-        let Some(tty) = &mut self.tty else {
-            return Ok(PasswordReply::Cancel);
-        };
-        if !request.is_active() || cancellation.is_cancelled() {
-            return Ok(PasswordReply::Cancel);
-        }
-        let original = nix::sys::termios::tcgetattr(&*tty).map_err(io::Error::other)?;
-        let mut mode = original.clone();
-        mode.local_flags
-            .remove(nix::sys::termios::LocalFlags::ECHO | nix::sys::termios::LocalFlags::ICANON);
-        mode.control_chars[nix::sys::termios::SpecialCharacterIndices::VMIN as usize] = 0;
-        mode.control_chars[nix::sys::termios::SpecialCharacterIndices::VTIME as usize] = 0;
-        nix::sys::termios::tcsetattr(&*tty, nix::sys::termios::SetArg::TCSANOW, &mode).map_err(io::Error::other)?;
-        let terminal = PromptTerminal { tty, original };
-        write!(
-            terminal.tty,
-            "[{}] {} (Escape cancels): ",
-            request.registered_job, request.sanitized_prompt
-        )?;
-        terminal.tty.flush()?;
-        let mut password = Password::new();
-        let mut scratch = Zeroizing::new([0; 1]);
-        loop {
-            if !request.is_active() || cancellation.is_cancelled() {
-                return Ok(PasswordReply::Cancel);
-            }
-            let mut fd = libc::pollfd {
-                fd: terminal.tty.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `fd` points to the live tty descriptor and is valid for this poll call.
-            let ready = unsafe { libc::poll(&mut fd, 1, 20) };
-            if ready == -1 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(io::Error::last_os_error());
-            }
-
-            if fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                return Ok(PasswordReply::Cancel);
-            }
-            if ready == 0 {
-                continue;
-            }
-            if terminal.tty.read(&mut scratch[..])? == 0 {
-                continue;
-            }
-            match scratch[0] {
-                b'\r' | b'\n' => return Ok(PasswordReply::Submit(password)),
-                27 => return Ok(PasswordReply::Cancel),
-                3 => {
-                    cancellation.cancel();
-                    return Ok(PasswordReply::Cancel);
-                }
-                8 | 127 => password.backspace(),
-                byte => {
-                    password.push(byte).map_err(io::Error::other)?;
-                }
-            }
-
-            scratch.zeroize();
-        }
-    }
-}
-
-struct PromptTerminal<'a> {
-    tty: &'a mut File,
-    original: nix::sys::termios::Termios,
-}
-
-impl Drop for PromptTerminal<'_> {
-    fn drop(&mut self) {
-        if nix::sys::termios::tcflush(&*self.tty, nix::sys::termios::FlushArg::TCIFLUSH).is_err() {
-            // Restoration continues even when flushing an already-closed tty fails.
-        }
-        if nix::sys::termios::tcsetattr(&*self.tty, nix::sys::termios::SetArg::TCSANOW, &self.original).is_err() {
-            // This is the last restoration attempt during Drop.
-        }
-        if writeln!(self.tty).is_err() {
-            // A closed tty cannot accept the visual newline.
-        }
-    }
 }

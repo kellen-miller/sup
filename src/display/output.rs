@@ -69,7 +69,13 @@ impl<F: FnMut(char, Style)> vte::Perform for OutputSink<'_, F> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
         if action != 'm' || ignore || !intermediates.is_empty() {
             return;
         }

@@ -34,7 +34,11 @@ fn plan_and_list_do_not_execute_synthetic_commands() {
             .current_dir(&home)
             .output()
             .unwrap();
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
     assert!(!marker.exists());
 }
@@ -89,7 +93,11 @@ fn migration_exclusively_creates_output() {
         .output()
         .unwrap();
     assert!(!second.status.success());
-    assert!(std::fs::read_to_string(input).unwrap().contains("name: one"));
+    assert!(
+        std::fs::read_to_string(input)
+            .unwrap()
+            .contains("name: one")
+    );
 }
 
 #[test]
@@ -134,7 +142,11 @@ fn explicit_false_preflight_migration_plans_through_cli() {
         .current_dir(&home)
         .output()
         .unwrap();
-    assert!(planned.status.success(), "{}", String::from_utf8_lossy(&planned.stderr));
+    assert!(
+        planned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
     assert!(String::from_utf8_lossy(&planned.stdout).contains("harmless"));
 }
 
@@ -264,7 +276,11 @@ fn run_uses_only_the_explicit_synthetic_config() {
         .current_dir(&home)
         .output()
         .unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert!(String::from_utf8_lossy(&result.stdout).contains("fixture-output"));
     assert!(home.join(".cache/sup/runs").exists());
 
@@ -309,8 +325,11 @@ fn terminal_pair() -> (std::fs::File, std::fs::File) {
     // SAFETY: successful openpty returned two new descriptors, each moved into exactly one File.
     let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
     for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
-        // SAFETY: these descriptors remain owned by the Files throughout the call.
-        assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, -1);
+        assert_ne!(
+            // SAFETY: these descriptors remain owned by the Files throughout the call.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            -1
+        );
     }
 
     assert_ne!(
@@ -426,7 +445,11 @@ command = ['/bin/sh', '-c', '''printf '\033]8;;https://example.test\033\\link\03
         .current_dir(home.path())
         .output()
         .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("link"), "{text}");
     assert!(text.contains("next"), "{text}");
@@ -460,11 +483,18 @@ fn final_failure_report_covers_parallel_process_and_prestart_failures_with_compl
         assert_eq!(result.status.code(), Some(1));
         let stdout = String::from_utf8_lossy(&result.stdout);
         let stderr = String::from_utf8_lossy(&result.stderr);
-        for label in ["Nonzero job (nonzero)", "Spawn job (spawn)", "Required job (required)"] {
+        for label in [
+            "Nonzero job (nonzero)",
+            "Spawn job (spawn)",
+            "Required job (required)",
+        ] {
             assert_eq!(stderr.matches(&format!("✗ {label}")).count(), 1, "{stderr}");
         }
 
-        assert!(stderr.contains("✗ Nonzero job (nonzero) · exit 7"), "{stderr}");
+        assert!(
+            stderr.contains("✗ Nonzero job (nonzero) · exit 7"),
+            "{stderr}"
+        );
         assert!(stderr.contains("cannot start ["), "{stderr}");
         assert!(stderr.contains("missing required requirement"), "{stderr}");
         let required = stderr.split("Required job (required)").nth(1).unwrap();
@@ -475,7 +505,11 @@ fn final_failure_report_covers_parallel_process_and_prestart_failures_with_compl
         assert!(!stderr.contains('\x1b'));
         assert!(!stdout.contains('\x1b'));
         assert!(!stderr.contains("│ first\n"));
-        assert_eq!(stderr.contains("│ second\n   │ third\n"), tail == 2, "{stderr}");
+        assert_eq!(
+            stderr.contains("│ second\n   │ third\n"),
+            tail == 2,
+            "{stderr}"
+        );
         let log = stderr
             .lines()
             .find_map(|line| line.trim().strip_prefix("log     ~/"))
@@ -486,7 +520,10 @@ fn final_failure_report_covers_parallel_process_and_prestart_failures_with_compl
         assert_eq!(raw, "first\n\x1b[31msecond\x1b[0m\nthird\n");
         assert!(stdout.contains(" ✓ success "), "{stdout}");
         assert!(stdout.contains(" ○ optional "), "{stdout}");
-        assert!(stdout.contains("1 passed · 3 failed · 1 skipped"), "{stdout}");
+        assert!(
+            stdout.contains("1 passed · 3 failed · 1 skipped"),
+            "{stdout}"
+        );
     }
 }
 
@@ -513,10 +550,19 @@ fn run_summary_markdown_is_written_and_printed_by_last() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no run summary found"));
 
-    let run = sup(&["--no-tui", "--tail", "2", "--config", config.to_str().unwrap()]);
+    let run = sup(&[
+        "--no-tui",
+        "--tail",
+        "2",
+        "--config",
+        config.to_str().unwrap(),
+    ]);
     assert_eq!(run.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&run.stdout);
-    assert!(stdout.contains("1 passed · 3 failed · 1 skipped"), "{stdout}");
+    assert!(
+        stdout.contains("1 passed · 3 failed · 1 skipped"),
+        "{stdout}"
+    );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains("cannot copy failure report"), "{stderr}");
     let last = sup(&["last"]);
@@ -524,12 +570,20 @@ fn run_summary_markdown_is_written_and_printed_by_last() {
     let summary = String::from_utf8_lossy(&last.stdout);
     assert!(summary.contains("| ✗ | nonzero | "), "{summary}");
     assert!(summary.contains("| ○ | optional | "), "{summary}");
-    assert!(summary.contains("## ✗ Nonzero job (`nonzero`)"), "{summary}");
+    assert!(
+        summary.contains("## ✗ Nonzero job (`nonzero`)"),
+        "{summary}"
+    );
     assert!(summary.contains("- Exit code: 7"), "{summary}");
     assert!(summary.contains("second\nthird\n````"), "{summary}");
     assert!(!summary.contains('\x1b'), "{summary}");
 
-    let quiet = sup(&["--no-tui", "--no-copy", "--config", config.to_str().unwrap()]);
+    let quiet = sup(&[
+        "--no-tui",
+        "--no-copy",
+        "--config",
+        config.to_str().unwrap(),
+    ]);
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("copy failure report"));
 }
 

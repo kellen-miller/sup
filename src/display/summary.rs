@@ -108,7 +108,11 @@ struct FailuresTemplate<'a> {
 pub fn print_summary(results: &[JobResult], log_dir: Option<&Path>, options: &SummaryOptions) {
     let view = SummaryView {
         counts: count_line(results, options.elapsed),
-        name_width: results.iter().map(|result| result.job.name.len()).max().unwrap_or(0),
+        name_width: results
+            .iter()
+            .map(|result| result.job.name.len())
+            .max()
+            .unwrap_or(0),
         jobs: results
             .iter()
             .map(|result| {
@@ -147,28 +151,32 @@ pub fn print_summary(results: &[JobResult], log_dir: Option<&Path>, options: &Su
             .collect(),
         log_dir: log_dir.map(|path| PathView::new(path, &options.home)),
     };
-    let paint = Painter { color: options.color };
-    let rendered = MarkdownTemplate { view: &view }.render().and_then(|markdown| {
-        let summary_path = log_dir.and_then(|directory| {
-            match logs::create_job_log(directory, logs::SUMMARY_FILE)
-                .and_then(|(path, mut file)| file.write_all(markdown.as_bytes()).map(|()| path))
-            {
-                Ok(path) => Some(PathView::new(&path, &options.home)),
-                Err(error) => {
-                    eprintln!("sup: cannot write run summary: {error}");
-                    None
+    let paint = Painter {
+        color: options.color,
+    };
+    let rendered = MarkdownTemplate { view: &view }
+        .render()
+        .and_then(|markdown| {
+            let summary_path = log_dir.and_then(|directory| {
+                match logs::create_job_log(directory, logs::SUMMARY_FILE)
+                    .and_then(|(path, mut file)| file.write_all(markdown.as_bytes()).map(|()| path))
+                {
+                    Ok(path) => Some(PathView::new(&path, &options.home)),
+                    Err(error) => {
+                        eprintln!("sup: cannot write run summary: {error}");
+                        None
+                    }
                 }
+            });
+            let checklist = ChecklistTemplate {
+                view: &view,
+                summary: summary_path,
+                paint,
             }
+            .render()?;
+            let failures = FailuresTemplate { view: &view, paint }.render()?;
+            Ok((markdown, checklist, failures))
         });
-        let checklist = ChecklistTemplate {
-            view: &view,
-            summary: summary_path,
-            paint,
-        }
-        .render()?;
-        let failures = FailuresTemplate { view: &view, paint }.render()?;
-        Ok((markdown, checklist, failures))
-    });
     let (markdown, checklist, failures) = match rendered {
         Ok(rendered) => rendered,
         Err(error) => {
@@ -232,7 +240,12 @@ fn status_note(result: &JobResult) -> String {
 }
 
 fn count_line(results: &[JobResult], elapsed: Duration) -> String {
-    let count = |status: JobStatus| results.iter().filter(|result| result.status == status).count();
+    let count = |status: JobStatus| {
+        results
+            .iter()
+            .filter(|result| result.status == status)
+            .count()
+    };
     let mut parts = vec![format!("{} passed", count(JobStatus::Succeeded))];
     for (status, word) in [
         (JobStatus::Failed, "failed"),
@@ -265,7 +278,9 @@ fn read_tail(path: &Path, tail_lines: usize) -> Result<Vec<String>, String> {
     file.seek(SeekFrom::Start(length.saturating_sub(TAIL_BYTES)))
         .map_err(cannot)?;
     let mut bytes = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut bytes).map_err(cannot)?;
+    file.take(TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
     let text = OutputParser::default().clean(&String::from_utf8_lossy(&bytes));
     let lines: Vec<&str> = text.lines().collect();
     Ok(lines[lines.len().saturating_sub(tail_lines)..]

@@ -33,7 +33,8 @@ pub fn create_run_dir(home: &Path) -> io::Result<PathBuf> {
                     Ok(()) => {}
                     Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
                         match fs::symlink_metadata(directory) {
-                            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                            Ok(metadata)
+                                if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
                             Ok(_) => {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
@@ -86,7 +87,10 @@ pub fn create_job_log(run_dir: &Path, name: &str) -> io::Result<(PathBuf, fs::Fi
         || name.contains('\\')
         || name.contains('\0')
     {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsafe log filename"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe log filename",
+        ));
     }
     let path = run_dir.join(name);
     let mut options = OpenOptions::new();
@@ -122,7 +126,8 @@ pub fn cleanup_old_runs(home: &Path, current: &Path, retention_days: i64) -> io:
             continue;
         }
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.modified()? >= cutoff {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.modified()? >= cutoff
+        {
             continue;
         }
         fs::remove_dir_all(path)?;
@@ -136,7 +141,8 @@ fn local_midnight(days_ago: i64) -> io::Result<SystemTime> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let now = libc::time_t::try_from(now).map_err(|_| io::Error::other("current time out of range"))?;
+    let now =
+        libc::time_t::try_from(now).map_err(|_| io::Error::other("current time out of range"))?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: both pointers are valid for the call; localtime_r fully initializes `local` on success.
     if unsafe { libc::localtime_r(&now, local.as_mut_ptr()) }.is_null() {
@@ -154,7 +160,9 @@ fn local_midnight(days_ago: i64) -> io::Result<SystemTime> {
     if midnight == -1 {
         return Err(io::Error::other("cannot compute local midnight"));
     }
-    Ok(u64::try_from(midnight).map_or(UNIX_EPOCH, |seconds| UNIX_EPOCH + Duration::from_secs(seconds)))
+    Ok(u64::try_from(midnight).map_or(UNIX_EPOCH, |seconds| {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }))
 }
 
 /// Returns the newest run's `summary.md`, ordering runs by the start timestamp in their directory names.
