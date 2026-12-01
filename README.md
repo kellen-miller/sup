@@ -71,22 +71,22 @@ Cleanup keeps run directories modified today, plus `retention_days` earlier loca
 
 ## Development
 
-CI uses the bundled Rust policy from [CI #21](https://github.com/kellen-miller/ci/pull/21), pinned in `.github/workflows/rust.yml`. Use the same revision locally; plain Cargo formatting and Clippy do not load that policy. Python 3.11+ and Bash are needed for the external check script, alongside Cargo, rustfmt and Clippy. SUP itself has no Python dependency.
+CI uses the bundled Rust policy from the kellen-miller/ci `v2.1.3` release, pinned in `.github/workflows/rust.yml`. Use the same revision locally; plain Cargo formatting and Clippy do not load that policy. Bash and network access (to download the verified CI runtime) are needed for the external check script, alongside Cargo, rustfmt and Clippy.
 
 Prepare a policy checkout once:
 
 ```bash
 sup_ci_checkout="$(mktemp -d)"
 git clone --filter=blob:none https://github.com/kellen-miller/ci.git "$sup_ci_checkout"
-git -C "$sup_ci_checkout" checkout --detach 9478f2f23f217048a86cb1916fb78b312f20afa7
+git -C "$sup_ci_checkout" checkout --detach c881357c2502f3bcd9abf1e4c4bc3f4cf4460989
 ```
 
 From SUP's checkout, run the same checks as CI:
 
 ```bash
-SETUP_TOOLCHAIN=false WORKING_DIRECTORY="$PWD" \
+RUNNER_TEMP="$(mktemp -d)" SETUP_TOOLCHAIN=false WORKING_DIRECTORY="$PWD" \
   CHECKS="fmt clippy test build" BUILD_PROFILE=release \
-  bash "$sup_ci_checkout/.github/actions/rust-check/check.sh"
+  bash "$sup_ci_checkout/.github/actions/run.sh" rust-check
 uvx yamllint==1.38.0 --strict .
 actionlint
 git diff --check

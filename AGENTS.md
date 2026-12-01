@@ -6,22 +6,22 @@
 
 ## Development Commands
 
-Use Cargo for runtime previews and the pinned shared CI script for validation. Rust policy comes from the exact `kellen-miller/ci` revision in `.github/workflows/rust.yml`; plain `cargo fmt` and `cargo clippy` do not apply it. Do not copy policy files or add inline lint suppressions. Bash and Python 3.11+ are external validation tools, not SUP runtime dependencies.
+Use Cargo for runtime previews and the pinned shared CI script for validation. Rust policy comes from the exact `kellen-miller/ci` revision in `.github/workflows/rust.yml`; plain `cargo fmt` and `cargo clippy` do not apply it. Do not copy policy files or add inline lint suppressions. Bash is an external validation tool, not a SUP runtime dependency.
 
 Prepare a checkout once (see README):
 
 ```bash
 sup_ci_checkout="$(mktemp -d)"
 git clone --filter=blob:none https://github.com/kellen-miller/ci.git "$sup_ci_checkout"
-git -C "$sup_ci_checkout" checkout --detach 9478f2f23f217048a86cb1916fb78b312f20afa7
+git -C "$sup_ci_checkout" checkout --detach c881357c2502f3bcd9abf1e4c4bc3f4cf4460989
 ```
 
 Before claiming work complete, run from SUP's checkout:
 
 ```bash
-SETUP_TOOLCHAIN=false WORKING_DIRECTORY="$PWD" \
+RUNNER_TEMP="$(mktemp -d)" SETUP_TOOLCHAIN=false WORKING_DIRECTORY="$PWD" \
   CHECKS="fmt clippy test build" BUILD_PROFILE=release \
-  bash "$sup_ci_checkout/.github/actions/rust-check/check.sh"
+  bash "$sup_ci_checkout/.github/actions/run.sh" rust-check
 uvx yamllint==1.38.0 --strict .
 actionlint
 git diff --check
