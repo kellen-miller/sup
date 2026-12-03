@@ -40,7 +40,7 @@ Do not execute configured update jobs unless the user explicitly asks for a real
 The default config is `$XDG_CONFIG_HOME/sup/config.toml`, or `$HOME/.config/sup/config.toml` when XDG_CONFIG_HOME is unset. If no default config exists, embedded `config.toml` jobs are used. Never discover config from the working directory.
 
 - Use `$HOME` for home-relative paths.
-- Use environment variables such as `$SUP_SKILLS_ROOT` for optional personal integrations.
+- Keep personal integrations out of the shipped defaults; they belong in the user's own config, located through environment variables and guarded by `required_env`.
 - Add `required_env`, `required_commands`, or `required_paths` so missing local setup is skipped or failed intentionally.
 - Keep `optional = true` for jobs that depend on tools not everyone has.
 - YAML parsing belongs only to `sup config migrate`; TOML is the runtime format.

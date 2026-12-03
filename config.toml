@@ -1,5 +1,3 @@
-# Optional skills job setup: set SUP_SKILLS_ROOT once in your shell profile to
-# the skills checkout directory before running `sup --only skills`.
 version = 1
 
 [aliases]
@@ -30,7 +28,7 @@ label = "Homebrew upgrade"
 phase = "core"
 command = ["brew", "upgrade", "--greedy", "--force"]
 required_commands = ["brew", "sudo"]
-optional = false
+optional = true
 auth = "on-demand"
 
 [[jobs]]
@@ -47,7 +45,7 @@ label = "Homebrew cleanup"
 phase = "core"
 command = ["brew", "cleanup", "--prune=all"]
 required_commands = ["brew"]
-optional = false
+optional = true
 
 [[jobs]]
 name = "zimfw-update"
@@ -105,14 +103,4 @@ label = "Cargo installed crates"
 phase = "parallel"
 command = ["cargo", "install-update", "--all", "--git"]
 required_commands = ["cargo", "cargo-install-update"]
-optional = true
-
-[[jobs]]
-name = "skills"
-label = "Agent skills"
-phase = "parallel"
-command = ["cargo", "run", "--quiet", "--locked", "--manifest-path", "$SUP_SKILLS_ROOT/Cargo.toml", "--bin", "skillctl", "--", "sync", "--root", "$SUP_SKILLS_ROOT"]
-required_commands = ["cargo"]
-required_paths = ["$SUP_SKILLS_ROOT/Cargo.toml", "$SUP_SKILLS_ROOT/Cargo.lock", "$SUP_SKILLS_ROOT/deps.yaml"]
-required_env = ["SUP_SKILLS_ROOT"]
 optional = true
