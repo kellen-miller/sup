@@ -162,7 +162,7 @@ fn run_config(
             };
             create_exclusive(
                 &output.unwrap_or(default_path),
-                config::DEFAULT_CONFIG.as_bytes(),
+                config::USER_CONFIG_TEMPLATE.as_bytes(),
             )
         }
         ConfigAction::Migrate { from, to } => migrate(&from, &to, home, env),

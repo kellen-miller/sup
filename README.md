@@ -56,31 +56,52 @@ Other flags:
 
 Out of the box, `sup` uses the jobs in [config.toml](config.toml). Each one is skipped if the tool it updates isn't installed, so the defaults are safe to run anywhere.
 
-To customize, write your own copy and edit it:
+Your own config layers on top of those defaults: you keep getting the built-in jobs as they improve, and only write down what you want different. Create it with:
 
 ```bash
 sup config init
 ```
 
-That creates `$XDG_CONFIG_HOME/sup/config.toml` (`~/.config/sup/config.toml` if `XDG_CONFIG_HOME` is unset). It will not overwrite an existing file, and `sup` never reads config from the current directory.
-
-A job looks like this:
+That writes a starter file to `$XDG_CONFIG_HOME/sup/config.toml` (`~/.config/sup/config.toml` if `XDG_CONFIG_HOME` is unset). It will not overwrite an existing file, and `sup` never reads config from the current directory. Run `sup plan` to see the combined result.
 
 ```toml
-[[jobs]]
-name = "gup"
-label = "Go tools"
+version = 1
+
+# Skip built-in jobs.
+remove = ["mas", "gcloud"]
+
+# Change a built-in job. Only the fields you set are replaced.
+[[override]]
+name = "brew-upgrade"
+command = ["brew", "upgrade"]
+
+# Add your own job. It runs after the built-in ones in its phase.
+[[add]]
+name = "dotfiles"
+label = "Dotfiles"
 phase = "parallel"
-command = ["env", "-u", "GOROOT", "gup", "update"]
-required_commands = ["env", "gup"]
-optional = true
+command = ["git", "-C", "$HOME/dotfiles", "pull", "--ff-only"]
+required_commands = ["git"]
+required_paths = ["$HOME/dotfiles"]
+
+# Add an alias, or replace a built-in one of the same name.
+[aliases]
+mine = ["dotfiles"]
+
+# Change individual run settings.
+[run]
+retention_days = 7
 ```
+
+`remove` and `override` must name a built-in job, and `add` must not; `sup` reports an error otherwise, so a typo can't silently do nothing. In TOML, `remove` has to come before the first `[[...]]` or `[...]` section.
+
+### Job fields
 
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique name, used with `--only` and `--skip` |
 | `label` | Display name in the dashboard and summary |
-| `phase` | `core` jobs run first, one at a time, in file order. `parallel` jobs run together afterwards. |
+| `phase` | `core` jobs run first, one at a time, in order. `parallel` jobs run together afterwards. |
 | `command` | The program and its arguments. This is not a shell string; use `["sh", "-c", "..."]` if you need a shell. |
 | `required_commands`, `required_paths`, `required_env` | What must exist for the job to run |
 | `optional` | When requirements are missing: `true` (the default) skips the job, `false` fails it |
@@ -89,14 +110,13 @@ optional = true
 
 `$HOME` and other environment variables are expanded in commands and paths.
 
-Aliases group jobs under one selector, so `sup --only brew` runs all four:
+An alias groups jobs under one selector. With the built-in `brew` alias, `sup --only brew` runs every Homebrew job.
 
-```toml
-[aliases]
-brew = ["brew-link-node-tools", "brew-upgrade", "brew-relink-node-tools", "brew-cleanup"]
-```
+The `[run]` table holds the settings for log retention and clipboard copying; see the comments in [config.toml](config.toml).
 
-The `[run]` table holds the defaults for log retention and clipboard copying; see the comments in [config.toml](config.toml).
+### Replacing the defaults entirely
+
+A config that lists `[[jobs]]` is standalone: `sup` runs exactly those jobs and ignores the built-in ones. Copy [config.toml](config.toml) as a starting point. `[[jobs]]` cannot be combined with `add`, `override`, or `remove`.
 
 ### Migrating a YAML config
 
@@ -106,7 +126,7 @@ Older versions of `sup` used YAML. Convert a file once with:
 sup config migrate --from old-config.yaml --to config.toml
 ```
 
-Neither file is overwritten. Homebrew jobs that used `sudo_preflight` are switched to `auth = "on-demand"`, and `sup` tells you when it does.
+Neither file is overwritten, and the result is a standalone config. Homebrew jobs that used `sudo_preflight` are switched to `auth = "on-demand"`, and `sup` tells you when it does.
 
 ## Authentication
 
