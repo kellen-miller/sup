@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG: &str = include_str!("../config.toml");
+pub const USER_CONFIG_TEMPLATE: &str = include_str!("../config.user.toml");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +59,47 @@ pub struct RawJob {
     pub log_name: Option<String>,
     #[serde(default)]
     pub auth: AuthMode,
+}
+
+/// A user config without `jobs`: changes layered on the embedded defaults.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    aliases: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    run: RunOverlay,
+    #[serde(default)]
+    add: Vec<RawJob>,
+    #[serde(default, rename = "override")]
+    overrides: Vec<JobOverride>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunOverlay {
+    retention_days: Option<i64>,
+    cleanup_logs: Option<bool>,
+    copy_failure_report: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobOverride {
+    name: String,
+    label: Option<String>,
+    phase: Option<String>,
+    command: Option<Vec<String>>,
+    required_commands: Option<Vec<String>>,
+    required_paths: Option<Vec<String>>,
+    required_env: Option<Vec<String>>,
+    optional: Option<bool>,
+    log_name: Option<String>,
+    auth: Option<AuthMode>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -200,7 +242,10 @@ pub fn resolve_path(
     Ok((base.join("sup/config.toml"), false))
 }
 
-/// Read and validate runtime TOML, falling back to embedded defaults only when the default file is absent.
+/// Read and validate runtime TOML.
+///
+/// A missing default file yields the embedded defaults. A file with `jobs` is standalone and replaces them;
+/// a file without `jobs` is layered on them through `add`, `override`, and `remove`.
 ///
 /// # Errors
 ///
@@ -210,11 +255,15 @@ pub fn load(
     home: &Path,
     environ: &HashMap<String, String>,
 ) -> Result<LoadedConfig, String> {
+    let defaults = || {
+        toml::from_str::<Config>(DEFAULT_CONFIG)
+            .map_err(|error| format!("invalid embedded defaults: {error}"))
+    };
     let (resolved, explicit) = resolve_path(path, environ)?;
-    let (text, source) = match fs::read_to_string(&resolved) {
-        Ok(text) => (text, resolved.display().to_string()),
+    let text = match fs::read_to_string(&resolved) {
+        Ok(text) => text,
         Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {
-            (DEFAULT_CONFIG.to_owned(), "embedded defaults".to_owned())
+            return normalize(defaults()?, home, environ, "embedded defaults".to_owned());
         }
         Err(error) => {
             return Err(format!(
@@ -223,9 +272,108 @@ pub fn load(
             ));
         }
     };
-    let raw: Config = toml::from_str(&text)
-        .map_err(|error| format!("invalid TOML config {}: {error}", source))?;
-    normalize(raw, home, environ, source)
+    let source = resolved.display().to_string();
+    let invalid = |error: toml::de::Error| format!("invalid TOML config {source}: {error}");
+    let table: toml::Table = toml::from_str(&text).map_err(invalid)?;
+    if table.contains_key("jobs") {
+        if let Some(key) = ["add", "override", "remove"]
+            .into_iter()
+            .find(|key| table.contains_key(*key))
+        {
+            return Err(format!(
+                "invalid config {source}: {key} cannot be combined with jobs; a config with jobs replaces the defaults"
+            ));
+        }
+        let raw: Config = toml::from_str(&text).map_err(invalid)?;
+        return normalize(raw, home, environ, source);
+    }
+
+    let overlay: Overlay = toml::from_str(&text).map_err(invalid)?;
+    let raw = apply_overlay(defaults()?, overlay)
+        .map_err(|error| format!("invalid config {source}: {error}"))?;
+    normalize(
+        raw,
+        home,
+        environ,
+        format!("{source} (extends embedded defaults)"),
+    )
+}
+
+/// Layer user changes on the default config: remove, then override, then add.
+fn apply_overlay(mut base: Config, overlay: Overlay) -> Result<Config, String> {
+    if overlay.version != 1 {
+        return Err(format!(
+            "unsupported config version {}; expected 1",
+            overlay.version
+        ));
+    }
+    for name in &overlay.remove {
+        let before = base.jobs.len();
+        base.jobs.retain(|job| job.name != *name);
+        if base.jobs.len() == before {
+            return Err(format!("remove names unknown default job {name}"));
+        }
+    }
+    for targets in base.aliases.values_mut() {
+        targets.retain(|target| !overlay.remove.contains(target));
+    }
+    base.aliases.retain(|_, targets| !targets.is_empty());
+
+    for change in overlay.overrides {
+        let job = base
+            .jobs
+            .iter_mut()
+            .find(|job| job.name == change.name)
+            .ok_or_else(|| format!("override names unknown default job {}", change.name))?;
+        if let Some(label) = change.label {
+            job.label = Some(label);
+        }
+        if let Some(log_name) = change.log_name {
+            job.log_name = Some(log_name);
+        }
+        if let Some(phase) = change.phase {
+            job.phase = phase;
+        }
+        if let Some(command) = change.command {
+            job.command = command;
+        }
+        if let Some(required_commands) = change.required_commands {
+            job.required_commands = required_commands;
+        }
+        if let Some(required_paths) = change.required_paths {
+            job.required_paths = required_paths;
+        }
+        if let Some(required_env) = change.required_env {
+            job.required_env = required_env;
+        }
+        if let Some(optional) = change.optional {
+            job.optional = optional;
+        }
+        if let Some(auth) = change.auth {
+            job.auth = auth;
+        }
+    }
+
+    for job in overlay.add {
+        if base.jobs.iter().any(|existing| existing.name == job.name) {
+            return Err(format!(
+                "add redefines default job {}; use override to change it",
+                job.name
+            ));
+        }
+        base.jobs.push(job);
+    }
+    base.aliases.extend(overlay.aliases);
+    base.run.retention_days = overlay
+        .run
+        .retention_days
+        .unwrap_or(base.run.retention_days);
+    base.run.cleanup_logs = overlay.run.cleanup_logs.unwrap_or(base.run.cleanup_logs);
+    base.run.copy_failure_report = overlay
+        .run
+        .copy_failure_report
+        .unwrap_or(base.run.copy_failure_report);
+    Ok(base)
 }
 
 /// Validate raw configuration and expand supported environment references.

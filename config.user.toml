@@ -1,0 +1,28 @@
+# Your sup config. It layers on top of the built-in jobs, and everything in it
+# is optional. Run `sup plan` to see the result.
+version = 1
+
+# Skip built-in jobs you don't want.
+# remove = ["mas", "gcloud"]
+
+# Change a built-in job. Only the fields you set are replaced.
+# [[override]]
+# name = "brew-upgrade"
+# command = ["brew", "upgrade"]
+
+# Add your own jobs.
+# [[add]]
+# name = "dotfiles"
+# label = "Dotfiles"
+# phase = "parallel"
+# command = ["git", "-C", "$HOME/dotfiles", "pull", "--ff-only"]
+# required_commands = ["git"]
+# required_paths = ["$HOME/dotfiles"]
+
+# Group jobs under one selector for --only and --skip.
+# [aliases]
+# mine = ["dotfiles"]
+
+# [run]
+# retention_days = 7
+# copy_failure_report = false

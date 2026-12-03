@@ -260,3 +260,103 @@ fn load_prefers_xdg_config_and_reports_explicit_missing_files() {
     assert!(error.contains("cannot read config"));
     assert!(error.contains("missing.toml"));
 }
+
+fn load_user_config(text: &str) -> Result<config::LoadedConfig, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, text).unwrap();
+    config::load(Some(&path), Path::new("/h"), &env())
+}
+
+fn embedded_defaults() -> config::LoadedConfig {
+    let dir = tempfile::tempdir().unwrap();
+    let variables = HashMap::from([("HOME".into(), dir.path().display().to_string())]);
+    config::load(None, Path::new("/h"), &variables).unwrap()
+}
+
+fn job<'a>(loaded: &'a config::LoadedConfig, name: &str) -> Option<&'a config::Job> {
+    loaded.jobs.iter().find(|job| job.name == name)
+}
+
+#[test]
+fn config_without_jobs_layers_add_override_and_remove_on_defaults() {
+    let defaults = embedded_defaults();
+    let loaded = load_user_config(
+        "version = 1\nremove = ['brew-cleanup', 'zimfw-update']\n\
+         [[override]]\nname = 'brew-upgrade'\ncommand = ['brew', 'upgrade']\noptional = false\n\
+         [[add]]\nname = 'mine'\nphase = 'parallel'\ncommand = ['echo', '$HOME']\n\
+         [aliases]\npersonal = ['mine']\n\
+         [run]\nretention_days = 7\n",
+    )
+    .unwrap();
+
+    assert!(
+        loaded
+            .source
+            .ends_with("config.toml (extends embedded defaults)")
+    );
+    assert_eq!(loaded.jobs.len(), defaults.jobs.len() - 1);
+    assert!(job(&loaded, "brew-cleanup").is_none());
+    assert_eq!(loaded.jobs.last().unwrap().name, "mine");
+    assert_eq!(job(&loaded, "mine").unwrap().command, ["echo", "/h"]);
+
+    let upgrade = job(&loaded, "brew-upgrade").unwrap();
+    assert_eq!(upgrade.command, ["brew", "upgrade"]);
+    assert!(!upgrade.optional);
+    assert_eq!(upgrade.auth, AuthMode::OnDemand);
+    assert_eq!(upgrade.label, job(&defaults, "brew-upgrade").unwrap().label);
+
+    assert_eq!(loaded.aliases["personal"], ["mine"]);
+    assert!(!loaded.aliases["brew"].contains(&"brew-cleanup".to_owned()));
+    assert!(!loaded.aliases.contains_key("zimfw"));
+    assert_eq!(loaded.retention_days, 7);
+    assert_eq!(loaded.cleanup_logs, defaults.cleanup_logs);
+}
+
+#[test]
+fn shipped_user_config_template_changes_nothing() {
+    let defaults = embedded_defaults();
+    let loaded = load_user_config(config::USER_CONFIG_TEMPLATE).unwrap();
+    assert_eq!(loaded.jobs, defaults.jobs);
+    assert_eq!(loaded.aliases, defaults.aliases);
+}
+
+#[test]
+fn config_with_jobs_stays_standalone_and_rejects_layering_keys() {
+    let standalone = "version = 1\n[[jobs]]\nname = 'only'\nphase = 'core'\ncommand = ['echo']\n";
+    let loaded = load_user_config(standalone).unwrap();
+    assert_eq!(loaded.jobs.len(), 1);
+    assert!(loaded.source.ends_with("config.toml"));
+
+    let mixed = format!("remove = ['mas']\n{standalone}");
+    assert!(
+        load_user_config(&mixed)
+            .unwrap_err()
+            .contains("remove cannot be combined with jobs")
+    );
+}
+
+#[test]
+fn layered_config_rejects_unknown_and_redefined_jobs() {
+    assert!(
+        load_user_config("remove = ['missing']")
+            .unwrap_err()
+            .contains("remove names unknown default job missing")
+    );
+    assert!(
+        load_user_config("[[override]]\nname = 'missing'\n")
+            .unwrap_err()
+            .contains("override names unknown default job missing")
+    );
+    assert!(
+        load_user_config("[[add]]\nname = 'gup'\nphase = 'core'\ncommand = ['echo']\n")
+            .unwrap_err()
+            .contains("add redefines default job gup")
+    );
+    assert!(
+        load_user_config("[[override]]\nname = 'gup'\nphase = 'sideways'\n")
+            .unwrap_err()
+            .contains("invalid phase")
+    );
+    assert!(load_user_config("[[override]]\nname = 'gup'\nunknown = 1\n").is_err());
+}

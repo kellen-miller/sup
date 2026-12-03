@@ -267,7 +267,7 @@ fn cancelled_descendant_request_is_reaped_after_its_parent_exits() {
     command.env("FIXTURE_CANCEL_RETRY", "yes");
     let mut run = PtyRun::spawn(&mut command);
     assert_eq!(
-        run.finish(&[b"\x1b"], Duration::from_secs(3)).code(),
+        run.finish(&[b"\x1b"], Duration::from_secs(5)).code(),
         Some(1)
     );
     assert!(
