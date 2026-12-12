@@ -150,6 +150,8 @@ Old run directories are deleted at the start of each run. By default only today'
 
 ## Development
 
+Install [mise](https://mise.jdx.dev) and run `mise install` for the pinned `uv`; Rust comes from `rust-toolchain.toml`.
+
 CI runs a shared Rust lint and format policy from [kellen-miller/ci](https://github.com/kellen-miller/ci), so plain `cargo fmt` and `cargo clippy` won't match it. To run the same checks locally, check out the revision pinned in [.github/workflows/rust.yml](.github/workflows/rust.yml):
 
 ```bash
