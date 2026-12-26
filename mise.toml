@@ -2,4 +2,4 @@
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-uv = "0.13.14"
+uv = "0.14.0"
